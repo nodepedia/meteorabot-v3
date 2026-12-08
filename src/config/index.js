@@ -221,7 +221,7 @@ export function buildConfig(e = {}) {
     entrybotSizeOptions: parseEntrybotSizeOptions(e.ENTRYBOT_SIZE_OPTIONS),
     // Refresh kandidat (pool list + posisi terbuka via RPC), bukan cadence sinyal.
     scanIntervalSec: num(e.ENTRY_SCAN_INTERVAL_SEC, 15),
-    timeframe: e.ENTRY_TIMEFRAME || "15m",
+    timeframe: e.ENTRY_TIMEFRAME || "5m",
     stAtrPeriod: num(e.ST_ATR_PERIOD, 10),
     stMultiplier: num(e.ST_MULTIPLIER, 3),
     expiryHours: num(e.ENTRY_EXPIRY_HOURS, 24),
@@ -354,7 +354,7 @@ export function buildConfig(e = {}) {
     // info (default) = naratif + warn/error; debug = ikut menampilkan [detail] teknis.
     logLevel: (e.LOG_LEVEL || "info").toLowerCase() === "debug" ? "debug" : "info",
 
-    timeframe: e.TIMEFRAME || "15m",
+    timeframe: e.TIMEFRAME || "5m",
 
     volumeCandleCount: num(e.VOLUME_CANDLE_COUNT, 5),
     volumeTimeframe: e.VOLUME_TIMEFRAME || "5m",

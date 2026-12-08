@@ -235,7 +235,7 @@ test("re-entry dilewati saat RSI >= 90 dan alert menyebut angkanya", async () =>
   assert.equal(calls[0].mint, MINT);
   assert.equal(calls[0].pool, POOL);
   assert.equal(calls[0].opts.priority, "exit");
-  assert.equal(calls[0].opts.resolution, "15m");
+  assert.equal(calls[0].opts.resolution, config.timeframe);
 
   const msg = buildCloseMessage("FOOD-SOL", "oor_kanan", 1.2, { success: true }, null, null, {
     willReenter: false,

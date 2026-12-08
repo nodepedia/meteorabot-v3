@@ -287,7 +287,7 @@ export async function spotReentryOverextendedSkipReason(pos, opts = {}) {
   const fetchCandlesFn = opts.fetchCandles || fetchCandles;
   const logWarn = opts.log?.warn || ((msg) => log.warn(msg));
   const pair = pos?.pair || pos?.position?.slice(0, 8) || "?";
-  const timeframe = opts.timeframe || config.timeframe || "15m";
+  const timeframe = opts.timeframe || config.timeframe || "5m";
 
   let candles = null;
   try {

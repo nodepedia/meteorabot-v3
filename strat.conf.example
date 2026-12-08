@@ -28,7 +28,7 @@ ENTRY_DEFAULT_SIZE_SOL=0.1
 # Sensitivitas sinyal diatur oleh JUPITER_POLL_INTERVAL_SEC.
 ENTRY_SCAN_INTERVAL_SEC=15
 # Timeframe candle untuk Supertrend (gmgn resolution): 1m/5m/15m/1h/4h/1d
-ENTRY_TIMEFRAME=15m
+ENTRY_TIMEFRAME=5m
 # Parameter Supertrend
 ST_ATR_PERIOD=10
 ST_MULTIPLIER=3
@@ -216,7 +216,7 @@ LOG_RETENTION_DAYS=7
 
 # ===== Exit — umum =====
 # Candle timeframe untuk indikator exit
-TIMEFRAME=15m
+TIMEFRAME=5m
 # Interval cek saat ada posisi (menit; 0.2 = 12 detik)
 POLL_INTERVAL_HOLD=0.2
 # Interval cek saat tidak ada posisi (menit)

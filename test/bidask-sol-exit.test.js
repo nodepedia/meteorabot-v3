@@ -319,7 +319,7 @@ test("RSI >= ambang membatalkan re-entry; candle kosong tetap re-entry", async (
 
   const hot = await planBidaskSolOorKananReentry(pos, "oor_kanan", {
     fetchCandles: async (_mint, _pool, opts) => {
-      assert.equal(opts.resolution, "15m");
+      assert.equal(opts.resolution, config.timeframe);
       assert.equal(opts.priority, "exit");
       return risingCandles();
     },

@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { supertrendFromClosed } from "../src/market/supertrend-state.js";
 
-const BAR = 900;
+const BAR = 300;
 
 function candle(time, close) {
   return { time, open: close, high: close + 1, low: close - 1, close, volume: 1 };
@@ -44,4 +44,17 @@ test("supertrendFromClosed rejects data missing the latest closed bar", () => {
   }
   // last candle = barStart - 2*BAR (bar terakhir yang tutup belum ada)
   assert.equal(supertrendFromClosed(candles, 10, 3), null);
+});
+
+test("supertrendFromClosed supports custom timeframe (15m)", () => {
+  const bar15m = 900;
+  const barStart = Math.floor(Date.now() / 1000 / bar15m) * bar15m;
+  const candles = [];
+  for (let i = 0; i < 20; i++) {
+    candles.push(candle(barStart - (19 - i) * bar15m, 100 + i));
+  }
+  const result = supertrendFromClosed(candles, 10, 3, Date.now(), "15m");
+  assert.ok(result);
+  assert.ok(["bullish", "bearish"].includes(result.direction));
+  assert.ok(Number.isFinite(result.line));
 });

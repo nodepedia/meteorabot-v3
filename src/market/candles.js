@@ -24,13 +24,16 @@ const METEORA_MAP = {
   "1d": { res: "24h", mul: 1 },
 };
 
-const CANDLE_15M_SEC = 900;
 const DISK_CACHE_SCHEMA = 1;
 const DISK_CACHE_MAX_AGE_MS = 2 * 3600 * 1000;
 
 const candleCache = new Map(); // key -> { at, candles } (TF native)
-const gmgn15mCache = new Map(); // mint -> { at, barStart, candles }
-const gmgn15mInflight = new Map(); // mint -> Promise
+const gmgnBarCache = new Map(); // key -> { at, barStart, candles }
+const gmgnBarInflight = new Map(); // key -> Promise
+
+function gmgnCacheKey(mint, resolution = "15m") {
+  return resolution === "15m" ? mint : `${mint}:${resolution}`;
+}
 
 function klineCacheFile() {
   if (process.env.GMGN_KLINE_CACHE_FILE && process.env.GMGN_KLINE_CACHE_FILE.trim()) {
@@ -90,15 +93,19 @@ function writeDiskKlineEntry(mint, entry) {
   }
 }
 
-export function clearGmgn15mCache({ includeDisk = true } = {}) {
-  gmgn15mCache.clear();
-  gmgn15mInflight.clear();
+export function clearGmgnBarCache({ includeDisk = true } = {}) {
+  gmgnBarCache.clear();
+  gmgnBarInflight.clear();
   if (includeDisk) {
     try {
       const file = klineCacheFile();
       if (fs.existsSync(file)) fs.unlinkSync(file);
     } catch {}
   }
+}
+
+export function clearGmgn15mCache(opts = {}) {
+  return clearGmgnBarCache(opts);
 }
 
 function cacheKey(mint, pool, resolution) {
@@ -121,8 +128,8 @@ function setCached(key, candles) {
 
 const meteoraLimiter = makeLimiter(Math.max(1, Number(config.meteoraMaxPerMin) || 0));
 
-function current15mBarStart(nowMs = Date.now()) {
-  return Math.floor(nowMs / 1000 / CANDLE_15M_SEC) * CANDLE_15M_SEC;
+function currentBarStart(barSec, nowMs = Date.now()) {
+  return Math.floor(nowMs / 1000 / barSec) * barSec;
 }
 
 function dedupeSort(candles) {
@@ -136,79 +143,88 @@ function dedupeSort(candles) {
   return unique;
 }
 
-// Bar tertutup terakhir yang seharusnya sudah tersedia pada data 15m.
-function latestClosed15mBarStart(nowMs = Date.now()) {
-  return current15mBarStart(nowMs) - CANDLE_15M_SEC;
+// Bar tertutup terakhir yang seharusnya sudah tersedia pada data bar-aligned.
+function latestClosedBarStart(barSec, nowMs = Date.now()) {
+  return currentBarStart(barSec, nowMs) - barSec;
 }
 
-function isFresh15mHit(hit, nowMs = Date.now()) {
+function isFreshBarHit(hit, barSec, nowMs = Date.now()) {
   if (!hit || !Array.isArray(hit.candles) || hit.candles.length === 0) return false;
-  if (hit.barStart !== current15mBarStart(nowMs)) return false;
+  if (hit.barStart !== currentBarStart(barSec, nowMs)) return false;
   const last = hit.candles[hit.candles.length - 1];
   if (!last) return false;
-  const lastBar = Math.floor(last.time / CANDLE_15M_SEC) * CANDLE_15M_SEC;
-  if (lastBar < latestClosed15mBarStart(nowMs)) return false;
+  const lastBar = Math.floor(last.time / barSec) * barSec;
+  if (lastBar < latestClosedBarStart(barSec, nowMs)) return false;
   return true;
 }
 
-// Cache 15m GMGN valid untuk seluruh bar berjalan; ganti saat bar berikutnya.
+// Cache bar-aligned GMGN valid untuk seluruh bar berjalan; ganti saat bar berikutnya.
 // Cache juga harus benar-benar memuat bar yang baru tutup, supaya data yang
 // belum lengkap (mis. GMGN telat) tidak dianggap final.
 // Jika Central Data Collector aktif, cek memori dulu lalu shared disk cache
 // agar worker entry & exit berbagi hasil fetch yang sama (0 duplikat request).
-export function getFreshGmgn15m(mint, nowMs = Date.now()) {
-  const memHit = gmgn15mCache.get(mint);
-  if (isFresh15mHit(memHit, nowMs)) return memHit;
+export function getFreshGmgnBar(mint, resolution = "15m", nowMs = Date.now()) {
+  const key = gmgnCacheKey(mint, resolution);
+  const barSec = parseResolutionSeconds(resolution);
+  const memHit = gmgnBarCache.get(key);
+  if (isFreshBarHit(memHit, barSec, nowMs)) return memHit;
 
-  const diskHit = readDiskKlineEntry(mint);
+  const diskHit = readDiskKlineEntry(key);
   if (diskHit) {
     if (!memHit || (Number(diskHit.at) || 0) >= (Number(memHit.at) || 0)) {
-      gmgn15mCache.set(mint, diskHit);
+      gmgnBarCache.set(key, diskHit);
     }
-    if (isFresh15mHit(diskHit, nowMs)) return diskHit;
+    if (isFreshBarHit(diskHit, barSec, nowMs)) return diskHit;
   }
 
   return null;
 }
 
-function getStaleGmgn15m(mint) {
-  const memHit = gmgn15mCache.get(mint);
-  const diskHit = readDiskKlineEntry(mint);
+export function getFreshGmgn15m(mint, nowMs = Date.now()) {
+  return getFreshGmgnBar(mint, "15m", nowMs);
+}
+
+function getStaleGmgnBar(mint, resolution = "15m") {
+  const key = gmgnCacheKey(mint, resolution);
+  const memHit = gmgnBarCache.get(key);
+  const diskHit = readDiskKlineEntry(key);
   if (diskHit && (!memHit || (Number(diskHit.at) || 0) > (Number(memHit.at) || 0))) {
-    gmgn15mCache.set(mint, diskHit);
+    gmgnBarCache.set(key, diskHit);
     return diskHit;
   }
   return memHit || null;
 }
 
-// Ambil ulang kline 15m dari GMGN (native), lalu simpan ke cache bar-aligned (memori + disk).
-async function refreshGmgn15m(mint, { limit = 90, priority = "normal", nowMs, deps = {} } = {}) {
-  if (gmgn15mInflight.has(mint)) return gmgn15mInflight.get(mint);
+// Ambil ulang kline dari GMGN (native), lalu simpan ke cache bar-aligned (memori + disk).
+async function refreshGmgnBar(mint, { resolution = "15m", limit = 90, priority = "normal", nowMs, deps = {} } = {}) {
+  const key = gmgnCacheKey(mint, resolution);
+  const barSec = parseResolutionSeconds(resolution);
+  if (gmgnBarInflight.has(key)) return gmgnBarInflight.get(key);
   const fetchKlineFn = deps.fetchGmgnKline || fetchGmgnKline;
   const p = (async () => {
     try {
-      const precheck = getFreshGmgn15m(mint, nowMs);
+      const precheck = getFreshGmgnBar(mint, resolution, nowMs);
       if (precheck) return precheck.candles;
 
-      const list = await fetchKlineFn(mint, { resolution: "15m", limit, priority });
+      const list = await fetchKlineFn(mint, { resolution, limit, priority });
       if (!list || list.length < 2) return null;
       const candles = dedupeSort(list);
       const now = nowMs ?? Date.now();
-      const barStart = current15mBarStart(now);
+      const barStart = currentBarStart(barSec, now);
       const entry = { at: now, barStart, candles };
-      gmgn15mCache.set(mint, entry);
-      writeDiskKlineEntry(mint, entry);
+      gmgnBarCache.set(key, entry);
+      writeDiskKlineEntry(key, entry);
       log.debug(
-        `[detail] GMGN 15m ${mint.slice(0, 8)}: ${candles.length} candle (bar ${new Date(barStart * 1000)
+        `[detail] GMGN ${resolution} ${mint.slice(0, 8)}: ${candles.length} candle (bar ${new Date(barStart * 1000)
           .toISOString()
           .slice(11, 16)}, prio=${priority})`
       );
       return candles;
     } finally {
-      gmgn15mInflight.delete(mint);
+      gmgnBarInflight.delete(key);
     }
   })();
-  gmgn15mInflight.set(mint, p);
+  gmgnBarInflight.set(key, p);
   return p;
 }
 
@@ -237,14 +253,14 @@ export async function fetchCandles(
   pool,
   { resolution, limit = 100, allowStale = true, priority = "normal", nowMs, deps = {} } = {}
 ) {
-  const res = resolution || config.timeframe || "15m";
+  const res = resolution || config.timeframe || "5m";
   if (!mint && !pool) {
     log.warn("fetchCandles: no mint/pool");
     return null;
   }
 
-  if (res === "15m" && config.candle15mSource === "gmgn" && mint) {
-    return fetchCandlesGmgn15m(mint, pool, { limit, allowStale, priority, nowMs, deps });
+  if (mint && ((res === "15m" && config.candle15mSource === "gmgn") || !pool)) {
+    return fetchCandlesGmgnBar(mint, pool, { resolution: res, limit, allowStale, priority, nowMs, deps });
   }
 
   const key = cacheKey(mint, pool, res);
@@ -273,19 +289,20 @@ export async function fetchCandles(
   return candles;
 }
 
-// Khusus 15m GMGN: pakai cache bar berjalan (memori / shared disk); saat bar
+// Bar-aligned GMGN: pakai cache bar berjalan (memori / shared disk); saat bar
 // berganti, tahan request sampai candleCloseDelaySec lalu refresh (blocking) agar
 // candle yang baru tutup langsung final. Cache benar-benar kosong juga blocking.
-export async function fetchCandlesGmgn15m(
+export async function fetchCandlesGmgnBar(
   mint,
   pool,
-  { limit = 100, allowStale = true, priority = "normal", nowMs, deps = {} } = {}
+  { resolution = "15m", limit = 100, allowStale = true, priority = "normal", nowMs, deps = {} } = {}
 ) {
   const now = nowMs ?? Date.now();
-  const fresh = getFreshGmgn15m(mint, now);
+  const barSec = parseResolutionSeconds(resolution);
+  const fresh = getFreshGmgnBar(mint, resolution, now);
   if (fresh) return fresh.candles.slice(-limit);
 
-  const stale = getStaleGmgn15m(mint);
+  const stale = getStaleGmgnBar(mint, resolution);
 
   // Bar sudah berganti tetapi bar baru belum tentu terbentuk/final. Selama
   // candleCloseDelaySec setelah pergantian bar, tahan request dan sajikan
@@ -293,13 +310,14 @@ export async function fetchCandlesGmgn15m(
   // - allowStale=true  : sajikan cache lama (perilaku lama).
   // - allowStale=false : kembalikan null agar pemanggil (mis. Supertrend)
   //   mencoba lagi pada tick berikutnya, bukan menghitung dari data stale.
-  const sinceBarStart = now / 1000 - current15mBarStart(now);
+  const sinceBarStart = now / 1000 - currentBarStart(barSec, now);
   if (sinceBarStart < config.candleCloseDelaySec) {
     return allowStale && stale ? stale.candles.slice(-limit) : null;
   }
 
   try {
-    const candles = await refreshGmgn15m(mint, {
+    const candles = await refreshGmgnBar(mint, {
+      resolution,
       limit: Math.max(limit, 90),
       priority,
       nowMs: now,
@@ -308,17 +326,21 @@ export async function fetchCandlesGmgn15m(
     if (candles) return candles.slice(-limit);
     return allowStale && stale ? stale.candles.slice(-limit) : null;
   } catch (err) {
-    log.warn(`GMGN 15m ${mint.slice(0, 8)}: ${err.message}`);
+    log.warn(`GMGN ${resolution} ${mint.slice(0, 8)}: ${err.message}`);
     if (config.gmgnFallbackToMeteora && pool) {
-      log.warn(`GMGN 15m gagal — fallback Meteora (degradasi) untuk ${pool.slice(0, 8)}`);
-      return fetchCandlesMeteora(pool, { resolution: "15m", limit });
+      log.warn(`GMGN ${resolution} gagal — fallback Meteora (degradasi) untuk ${pool.slice(0, 8)}`);
+      return fetchCandlesMeteora(pool, { resolution, limit });
     }
     return allowStale && stale ? stale.candles.slice(-limit) : null;
   }
 }
 
+export async function fetchCandlesGmgn15m(mint, pool, opts = {}) {
+  return fetchCandlesGmgnBar(mint, pool, { ...opts, resolution: "15m" });
+}
+
 async function fetchCandlesMeteora(pool, { resolution, limit = 100 } = {}) {
-  const res = resolution || config.timeframe || "15m";
+  const res = resolution || config.timeframe || "5m";
   const meta = METEORA_MAP[res];
 
   if (!meta || !meta.mul) {
@@ -387,7 +409,7 @@ async function fetchCandlesMeteora(pool, { resolution, limit = 100 } = {}) {
 }
 
 async function fetchCandlesGMGN(mint, { resolution, limit = 100, priority = "normal", deps = {} } = {}) {
-  const res = resolution || config.timeframe || "15m";
+  const res = resolution || config.timeframe || "5m";
   const minNeeded = Math.min(30, Math.max(2, limit));
   const fetchKlineFn = deps.fetchGmgnKline || fetchGmgnKline;
 
@@ -437,7 +459,7 @@ function aggregateCandles(candles, groupSize, candleSecs) {
   return [...buckets.keys()].sort((a, b) => a - b).map((t) => buckets.get(t));
 }
 
-function parseResolutionSeconds(res) {
+export function parseResolutionSeconds(res) {
   const map = {
     "1m": 60,
     "5m": 300,
